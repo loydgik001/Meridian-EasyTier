@@ -1,0 +1,70 @@
+protocol = 1
+icon = "icon.png"
+id = "easytier"
+version = "0.1.0"
+name = "plugin_name"
+description = "plugin_description"
+
+[room]
+implementation = "plugin"
+
+[forwarding]
+implementation = "plugin"
+
+[entry]
+type = "exe"
+path = "meridian_easytier.exe"
+
+[account]
+provider = "easytier-local"
+name = "account_name"
+mode = "profile"
+field = "player"
+
+[[fields]]
+key = "player"
+kind = "text"
+label = "field_player_label"
+default = "Player"
+
+[[fields]]
+key = "port"
+scope = "room"
+kind = "port"
+label = "field_port_label"
+role = "host"
+default = "25565"
+
+[[fields]]
+key = "invite"
+purpose = "invite_code"
+scope = "room"
+kind = "secret"
+label = "field_invite_label"
+role = "join"
+hint = "field_invite_hint"
+
+[[fields]]
+key = "node"
+kind = "text"
+label = "field_node_label"
+default = "tcp://public.easytier.top:11010"
+
+[[fields]]
+key = "ipv6"
+kind = "toggle"
+label = "field_ipv6_label"
+default = "true"
+
+[[fields]]
+key = "latency"
+kind = "toggle"
+label = "field_latency_label"
+default = "true"
+
+[errors]
+dependency = "error_dependency"
+tunnel = "error_tunnel"
+lobby = "error_lobby"
+config = "error_config"
+forward = "error_forward"
