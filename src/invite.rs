@@ -7,7 +7,7 @@ pub struct Invite(pub String);
 impl Invite {
     pub fn generate() -> Result<Self> {
         let mut bytes = [0; 16];
-        getrandom::fill(&mut bytes).map_err(|_| "lobby")?;
+        getrandom::fill(&mut bytes).map_err(|_| "invite_create")?;
         let value = u128::from_le_bytes(bytes) % 34u128.pow(16);
         Ok(Self::encode(value - value % 7))
     }
@@ -25,28 +25,28 @@ impl Invite {
     }
 
     pub fn parse(code: &str) -> Result<Self> {
-        let payload = code.trim().strip_prefix("U/").ok_or("lobby")?;
+        let payload = code.trim().strip_prefix("U/").ok_or("invite")?;
         if payload.len() != 19 {
-            return Err("lobby");
+            return Err("invite");
         }
         // Scaffolding transmits the least significant base-34 digit first.
         let mut value = 0u128;
         for (position, ch) in payload.bytes().enumerate().rev() {
             if matches!(position, 4 | 9 | 14) {
                 if ch != b'-' {
-                    return Err("lobby");
+                    return Err("invite");
                 }
                 continue;
             }
             let digit = match ch.to_ascii_uppercase() {
                 b'I' => 1,
                 b'O' => 0,
-                c => ALPHABET.iter().position(|&d| d == c).ok_or("lobby")?,
+                c => ALPHABET.iter().position(|&d| d == c).ok_or("invite")?,
             };
             value = value * 34 + digit as u128;
         }
         if !value.is_multiple_of(7) {
-            return Err("lobby");
+            return Err("invite");
         }
         Ok(Self::encode(value))
     }

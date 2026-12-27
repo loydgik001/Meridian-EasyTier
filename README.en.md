@@ -12,13 +12,17 @@ In FlSteamLua, open **Tools → Multiplayer → Manage multiplayer plugins**, se
 2. The host starts the game server, clicks Host a room and enters its port (default `25565`). Once the room opens, share the `U/XXXX-XXXX-XXXX-XXXX` invite code privately.
 3. Guests click Join a room and enter the code, then connect in the game to the `127.0.0.1:port` address shown in the lobby. EasyTier forwards both TCP and UDP on this port. Keep the session running while playing.
 
+When you join, the plugin retries an interrupted lobby handshake for up to 10 seconds. If the local UDP port is busy, the plugin tries another port. Use the address shown in the lobby.
+
+Connection errors identify the failed step. If host discovery times out, check that the room is open and both players use the same bootstrap node. If the P2P connection times out, check that both networks allow direct connections.
+
 ## Meridian CLI
 
 Extract the ZIP into `%LOCALAPPDATA%\Meridian\plugins` so the folder contains `easytier\plugin.toml`. Run `meridian plugins` to check discovery. Host with `meridian host easytier player=Host port=25565`. Guests run `meridian join easytier player=Guest` and enter the invite code at the prompt.
 
 ## Build
 
-Install the Rust MSVC toolchain and PowerShell 7 on Windows x64. Check out [Meridian](https://github.com/loydgik001/Meridian) at `v0.1.0` alongside this project. The build uses the SDK at `../Meridian/crates/sdk`. The plugin uses the SDK for the process protocol and session lifecycle and implements its own lobby, invitations and port forwarding.
+Install the Rust MSVC toolchain and PowerShell 7 on Windows x64. Check out [Meridian](https://github.com/loydgik001/Meridian) at `v0.1.1` alongside this project. The build uses the SDK at `../Meridian/crates/sdk`. The plugin uses the SDK for the process protocol and session lifecycle and implements its own lobby, invitations and port forwarding.
 
 Run `pwsh -File ./build.ps1` from the repository root. The script downloads the official EasyTier ZIP and verifies its SHA-256 checksum. Append `-EasyTierZip <file>` to supply a local archive. The build produces `dist/easytier/` and `dist/Meridian-EasyTier-windows-x64.zip`.
 

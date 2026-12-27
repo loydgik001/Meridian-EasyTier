@@ -2,7 +2,9 @@ use crate::LOCAL;
 use multiplayer_sdk::{Result, peers};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     io::{self, ErrorKind},
+    net::SocketAddr,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -19,14 +21,14 @@ const PROTOCOLS: &[u8] =
     b"c:ping\0c:protocols\0c:server_port\0c:player_ping\0c:player_profiles_list";
 const MAX_BODY: usize = 65536;
 
-#[derive(Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "UPPERCASE")]
 enum Kind {
     Host,
     Guest,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Player {
     name: String,
     pub machine_id: String,
@@ -68,55 +70,70 @@ async fn send(socket: &mut TcpStream, header: &[u8], body: &[u8]) -> io::Result<
     socket.write_all(&buf).await
 }
 
+struct Guest {
+    player: Player,
+    connection: SocketAddr,
+    seen: Instant,
+}
+
 pub struct Server {
     game: u16,
-    players: Vec<(Player, Instant)>,
+    host: Player,
+    guests: Vec<Guest>,
 }
 
 impl Server {
-    fn ping(&mut self, data: &[u8]) -> Option<Vec<u8>> {
-        let mut guest: Player = serde_json::from_slice(data).ok()?;
-        if !Player::valid_name(&guest.name)
-            || !Player::valid_name(&guest.machine_id)
-            || guest.vendor.len() > 256
-            || guest.machine_id == self.players[0].0.machine_id
+    fn ping(&mut self, connection: SocketAddr, data: &[u8]) -> Option<Vec<u8>> {
+        let mut player: Player = serde_json::from_slice(data).ok()?;
+        if !Player::valid_name(&player.name)
+            || !Player::valid_name(&player.machine_id)
+            || player.vendor.len() > 256
+            || player.machine_id == self.host.machine_id
         {
             return None;
         }
-        guest.kind = Some(Kind::Guest);
+        player.kind = Some(Kind::Guest);
+        let guest = Guest {
+            player,
+            connection,
+            seen: Instant::now(),
+        };
         if let Some(item) = self
-            .players
+            .guests
             .iter_mut()
-            .find(|(p, _)| p.machine_id == guest.machine_id)
+            .find(|item| item.player.machine_id == guest.player.machine_id)
         {
-            *item = (guest, Instant::now());
+            *item = guest;
         } else {
-            if self.players.len() >= 64 {
+            if self.guests.len() >= 63 {
                 return None;
             }
-            self.players.push((guest, Instant::now()));
-            peers(self.players.len() - 1);
+            self.guests.push(guest);
+            peers(self.guests.len());
         }
         Some(Vec::new())
     }
 
-    fn expire(&mut self, now: Instant) {
-        let old = self.players.len();
-        self.players
-            .retain(|(p, seen)| p.kind == Some(Kind::Host) || now.duration_since(*seen) <= EXPIRY);
-        if old != self.players.len() {
-            peers(self.players.len() - 1);
+    fn cleanup(&mut self, now: Instant, closed: Option<SocketAddr>) {
+        let old = self.guests.len();
+        self.guests.retain(|guest| {
+            Some(guest.connection) != closed && now.duration_since(guest.seen) <= EXPIRY
+        });
+        if old != self.guests.len() {
+            peers(self.guests.len());
         }
     }
 
-    fn handle(&mut self, method: &[u8], data: Vec<u8>) -> Option<Vec<u8>> {
+    fn handle(&mut self, connection: SocketAddr, method: &[u8], data: Vec<u8>) -> Option<Vec<u8>> {
         match method {
             b"c:ping" => Some(data),
             b"c:protocols" => Some(PROTOCOLS.into()),
             b"c:server_port" => Some(self.game.to_be_bytes().into()),
-            b"c:player_ping" => self.ping(&data),
+            b"c:player_ping" => self.ping(connection, &data),
             b"c:player_profiles_list" => {
-                let players: Vec<_> = self.players.iter().map(|(profile, _)| profile).collect();
+                let players: Vec<_> = std::iter::once(&self.host)
+                    .chain(self.guests.iter().map(|guest| &guest.player))
+                    .collect();
                 serde_json::to_vec(&players)
                     .ok()
                     .filter(|b| b.len() <= MAX_BODY)
@@ -125,7 +142,11 @@ impl Server {
         }
     }
 
-    async fn exchange(room: &Mutex<Self>, socket: &mut TcpStream) -> io::Result<()> {
+    async fn exchange(
+        room: &Mutex<Self>,
+        socket: &mut TcpStream,
+        connection: SocketAddr,
+    ) -> io::Result<()> {
         let length = socket.read_u8().await? as usize;
         if !(1..=128).contains(&length) {
             return Err(ErrorKind::InvalidData.into());
@@ -133,7 +154,7 @@ impl Server {
         let mut method = vec![0; length];
         socket.read_exact(&mut method).await?;
         let data = body(socket).await?;
-        let response = room.lock().unwrap().handle(&method, data);
+        let response = room.lock().unwrap().handle(connection, &method, data);
         match response {
             Some(reply) => send(socket, &[0], &reply).await,
             None => send(socket, &[32], &[]).await,
@@ -144,19 +165,24 @@ impl Server {
         host.kind = Some(Kind::Host);
         let room = Arc::new(Mutex::new(Self {
             game,
-            players: vec![(host, Instant::now())],
+            host,
+            guests: Vec::new(),
         }));
         let mut sessions = JoinSet::new();
         let mut cleanup = interval(HEARTBEAT);
         loop {
             tokio::select! {
-                _ = cleanup.tick() => room.lock().unwrap().expire(Instant::now()),
+                _ = cleanup.tick() => room.lock().unwrap().cleanup(Instant::now(), None),
                 _ = sessions.join_next(), if !sessions.is_empty() => {},
                 incoming = listener.accept(), if sessions.len() < 128 => {
-                    let (mut socket, _) = incoming?;
+                    let (mut socket, connection) = incoming?;
                     let room = room.clone();
                     sessions.spawn(async move {
-                        while let Ok(Ok(())) = timeout(EXPIRY * 2, Self::exchange(&room, &mut socket)).await {}
+                        while let Ok(Ok(())) = timeout(
+                            EXPIRY * 2,
+                            Self::exchange(&room, &mut socket, connection),
+                        ).await {}
+                        room.lock().unwrap().cleanup(Instant::now(), Some(connection));
                     });
                 }
             }
@@ -186,9 +212,15 @@ impl Client {
             return Err(ErrorKind::InvalidData.into());
         }
         let reply = self.request(b"c:player_profiles_list", &[]).await?;
-        let list: Vec<Player> = serde_json::from_slice(&reply)?;
-        if !list.iter().any(|p| p.machine_id == self.player.machine_id)
-            || !list.iter().any(|p| p.kind == Some(Kind::Host))
+        let list: Vec<Player> =
+            serde_json::from_slice(&reply).map_err(|_| ErrorKind::InvalidData)?;
+        let mut ids = HashSet::new();
+        // A Scaffolding server can omit a guest's kind on its first heartbeat.
+        if !list.iter().all(|p| ids.insert(&p.machine_id))
+            || list.iter().filter(|p| p.kind == Some(Kind::Host)).count() != 1
+            || !list
+                .iter()
+                .any(|p| p.machine_id == self.player.machine_id && p.kind != Some(Kind::Host))
         {
             return Err(ErrorKind::InvalidData.into());
         }
@@ -208,15 +240,36 @@ impl Client {
     }
 
     pub async fn connect(control: u16, player: Player) -> Result<(Self, u16, usize)> {
-        timeout(EXPIRY, Self::handshake(control, player))
-            .await
-            .map_err(|_| "lobby")?
-            .map_err(|_| "lobby")
+        // EasyTier can accept the local connection before the remote path is ready.
+        timeout(EXPIRY, async {
+            loop {
+                match Self::handshake(control, player.clone()).await {
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            ErrorKind::ConnectionRefused
+                                | ErrorKind::ConnectionAborted
+                                | ErrorKind::ConnectionReset
+                                | ErrorKind::BrokenPipe
+                                | ErrorKind::UnexpectedEof
+                        ) =>
+                    {
+                        sleep(Duration::from_millis(250)).await
+                    }
+                    result => return result.map_err(|_| "handshake"),
+                }
+            }
+        })
+        .await
+        .map_err(|_| "handshake_timeout")?
     }
 
     pub async fn monitor(&mut self, mut previous: usize) -> Result<()> {
         loop {
-            sleep(HEARTBEAT).await;
+            tokio::select! {
+                _ = self.socket.read_u8() => return Err("lobby"),
+                _ = sleep(HEARTBEAT) => {}
+            }
             let count = timeout(EXPIRY, self.heartbeat())
                 .await
                 .map_err(|_| "lobby")?
@@ -246,19 +299,44 @@ mod tests {
         server.abort();
     }
 
+    #[tokio::test]
+    async fn retries_an_interrupted_handshake_and_detects_host_exit_before_next_ping() {
+        let listener = TcpListener::bind((LOCAL, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut first, _) = listener.accept().await.unwrap();
+            first.read_u8().await.unwrap();
+            drop(first);
+            Server::serve(listener, Player::new("host"), 25565).await
+        });
+        let (mut client, game, count) = Client::connect(port, Player::new("guest")).await.unwrap();
+        assert_eq!((game, count), (25565, 1));
+        server.abort();
+        let exit = timeout(Duration::from_secs(2), client.monitor(count)).await;
+        assert_eq!(exit.unwrap(), Err("lobby"));
+    }
+
     #[test]
-    fn guests_expire_without_removing_the_host() {
+    fn disconnect_only_removes_the_current_connection_and_idle_guests_expire() {
         let mut host = Player::new("host");
         host.kind = Some(Kind::Host);
         let mut server = Server {
             game: 25565,
-            players: vec![(host, Instant::now())],
+            host,
+            guests: Vec::new(),
         };
         let profile = serde_json::to_vec(&Player::new("guest")).unwrap();
-        server.ping(&profile).unwrap();
-        assert_eq!(server.players.len(), 2);
-        server.expire(Instant::now() + EXPIRY + HEARTBEAT);
-        assert_eq!(server.players.len(), 1);
-        assert_eq!(server.players[0].0.name, "host");
+        let first = SocketAddr::from((LOCAL, 1234));
+        let second = SocketAddr::from((LOCAL, 1235));
+        server.ping(first, &profile).unwrap();
+        server.ping(second, &profile).unwrap();
+        server.cleanup(Instant::now(), Some(first));
+        assert_eq!(server.guests.len(), 1);
+        server.cleanup(Instant::now(), Some(second));
+        assert!(server.guests.is_empty());
+        server.ping(first, &profile).unwrap();
+        server.cleanup(Instant::now() + EXPIRY + HEARTBEAT, None);
+        assert!(server.guests.is_empty());
+        assert_eq!(server.host.name, "host");
     }
 }
