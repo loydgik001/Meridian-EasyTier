@@ -1,15 +1,53 @@
 protocol = 1
 icon = "icon.png"
 id = "easytier"
-version = "0.1.1"
-name = "plugin_name"
-description = "plugin_description"
+version = "0.2.0"
+name = "name"
+description = "description"
+
+[invite_prefixes]
+"U/" = {room_protocol = "scaffolding"}
+"ET2-" = {room_protocol = "meridian", mode = "ports"}
+"ETL2-" = {room_protocol = "meridian", mode = "lan"}
+
+[capabilities]
+avatars = true
 
 [room]
+implementation = "core"
+members = true
+latency = true
+chat = true
+password = true
+moderation = true
+
+[[room.overrides]]
+when = { room_protocol = "scaffolding" }
 implementation = "plugin"
+password = false
+moderation = false
 
 [forwarding]
-implementation = "plugin"
+implementation = "core"
+tcp = true
+udp = true
+approval = true
+remapping = true
+port_selection = "deferred"
+
+[[forwarding.overrides]]
+when = { room_protocol = "scaffolding" }
+port_selection = "fixed"
+max_ports = 1
+udp = false
+approval = false
+remapping = false
+extra_ports = true
+
+[lan]
+implementation = "core"
+default_mtu = 1200
+when = { mode = "lan" }
 
 [entry]
 type = "exe"
@@ -17,9 +55,10 @@ path = "meridian_easytier.exe"
 
 [account]
 provider = "easytier-local"
-name = "account_name"
+name = "provider"
 mode = "profile"
 field = "player"
+avatar = "avatar"
 
 [[fields]]
 key = "player"
@@ -28,45 +67,182 @@ label = "field_player_label"
 default = "Player"
 
 [[fields]]
-key = "port"
+key = "room_protocol"
+purpose = "room_protocol"
+kind = "choice"
+label = "protocol"
+hint = "hint_protocol"
 scope = "room"
-kind = "port"
-label = "field_port_label"
-role = "host"
-default = "25565"
+default = "meridian"
+choices = { meridian = "meridian", scaffolding = "scaffolding" }
+
+[[fields]]
+key = "mode"
+when = { room_protocol = "meridian" }
+kind = "choice"
+label = "network_mode"
+scope = "settings"
+default = "ports"
+choices = { ports = "mode_ports", lan = "mode_lan" }
+hint = "hint_mode"
 
 [[fields]]
 key = "invite"
 purpose = "invite_code"
 scope = "room"
 kind = "secret"
-label = "field_invite_label"
+label = "invite"
 role = "join"
-hint = "field_invite_hint"
+
+[[fields]]
+key = "roomName"
+purpose = "room_name"
+live = true
+kind = "text"
+label = "field_room_name"
+hint = "hint_room_name"
+role = "host"
+scope = "room"
+optional = true
+
+[[fields]]
+key = "capacity"
+when = { room_protocol = "meridian" }
+live = true
+kind = "integer"
+min = 2
+max = 17
+label = "field_capacity"
+default = "8"
+role = "host"
+scope = "room"
+
+[[fields]]
+key = "roomPassword"
+when = { room_protocol = "meridian" }
+purpose = "room_password"
+live = true
+kind = "secret"
+label = "field_room_password"
+scope = "room"
+optional = true
+
+[[fields]]
+key = "passwordAttempts"
+when = { room_protocol = "meridian" }
+kind = "integer"
+label = "field_attempts"
+hint = "hint_attempts"
+group = "group_access"
+scope = "settings"
+role = "host"
+min = 1
+max = 10
+default = "5"
+
+[[fields]]
+key = "passwordWindow"
+when = { room_protocol = "meridian" }
+kind = "integer"
+label = "field_window"
+hint = "hint_window"
+group = "group_access"
+scope = "settings"
+role = "host"
+min = 10
+max = 600
+default = "60"
+
+[[fields]]
+key = "bindAddress"
+when = { mode = "ports" }
+kind = "text"
+label = "field_bind"
+hint = "hint_bind"
+scope = "settings"
+role = "join"
+group = "group_guest"
+default = "127.0.0.1"
+
+[[fields]]
+key = "autoApprove"
+when = { mode = "ports" }
+kind = "toggle"
+label = "field_approve"
+hint = "hint_approve"
+scope = "settings"
+role = "join"
+group = "group_guest"
+default = "false"
+
+[[fields]]
+key = "rememberApprovals"
+when = { mode = "ports" }
+kind = "toggle"
+label = "field_remember"
+scope = "settings"
+role = "join"
+group = "group_guest"
+default = "true"
 
 [[fields]]
 key = "node"
 kind = "text"
 label = "field_node_label"
-default = "tcp://public.easytier.top:11010"
+group = "group_network"
+hint = "hint_node"
+optional = true
+
+[[fields]]
+key = "description"
+when = { room_protocol = "scaffolding" }
+live = true
+kind = "text"
+label = "room_description"
+role = "host"
+scope = "room"
+optional = true
+
+[[fields]]
+key = "avatar"
+kind = "image"
+label = "avatar"
+hint = "hint_avatar"
+scope = "settings"
+optional = true
+
+[[fields]]
+key = "route"
+kind = "choice"
+label = "field_route"
+group = "group_network"
+default = "auto"
+choices = { auto = "route_auto", direct = "route_direct" }
 
 [[fields]]
 key = "ipv6"
 kind = "toggle"
 label = "field_ipv6_label"
+group = "group_network"
 default = "true"
 
 [[fields]]
 key = "latency"
 kind = "toggle"
 label = "field_latency_label"
+group = "group_network"
 default = "true"
 
 [errors]
+avatar = "error_avatar"
+game_offline = "error_game_offline"
+not_started = "error_game_offline"
+identity = "error_identity"
+peer_identity = "error_peer_identity"
+self = "error_self"
+forward = "error_forward"
 config = "error_config"
-invite = "error_invite"
 invite_create = "error_invite_create"
-lobby_listen = "error_lobby_listen"
 dependency = "error_dependency"
 rpc_bind = "error_rpc_bind"
 core_start = "error_core_start"
@@ -81,10 +257,19 @@ host_timeout = "error_host_timeout"
 host_conflict = "error_host_conflict"
 address_timeout = "error_address_timeout"
 p2p_timeout = "error_p2p_timeout"
-lobby_forward = "error_lobby_forward"
-handshake = "error_handshake"
-handshake_timeout = "error_handshake_timeout"
-forward = "error_forward"
-game_tcp = "error_game_tcp"
-game_udp = "error_game_udp"
-lobby = "error_lobby"
+room = "error_room"
+room_info = "error_room_info"
+full = "error_full"
+locked = "error_locked"
+kicked = "error_kicked"
+banned = "error_banned"
+retry = "error_retry"
+modeMismatch = "error_mode_mismatch"
+adapter = "error_adapter"
+elevation = "error_elevation"
+unreachable = "error_unreachable"
+invite = "error_invite"
+ports = "error_ports"
+bind = "error_bind"
+transport = "error_transport"
+protocol = "error_protocol"

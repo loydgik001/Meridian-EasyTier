@@ -1,29 +1,117 @@
-use crate::{LOCAL, invite::Invite};
-use multiplayer_sdk::{Request, Result};
+use crate::LOCAL;
+use multiplayer_sdk::{LinkRoute, Request, Result};
 use serde::Deserialize;
 use std::{
+    collections::HashMap,
     env,
-    io::{self, ErrorKind},
-    net::{SocketAddr, UdpSocket},
+    net::{Ipv4Addr, SocketAddr},
     num::NonZeroU16,
     path::PathBuf,
     process::Stdio,
+    sync::Mutex,
     time::Duration,
 };
 use tokio::{
     net::TcpListener,
     process::{Child, Command},
+    sync::{Notify, watch},
     time::{sleep, timeout},
 };
 
-const HOST: &str = "10.114.51.41";
-const PREFIX: &str = "scaffolding-mc-server-";
+pub const HOST: &str = "10.118.1.1";
+pub const STANDARD_HOST: &str = "scaffolding-mc-server-";
+const HOST_MARKER: &str = "mdn-host-";
+// Share discovery nodes with Terracotta even when a particular TCP node is offline.
+const PUBLIC_NODES: &[&str] = &[
+    "tcp://public.easytier.top:11010",
+    "tcp://public2.easytier.cn:54321",
+    "https://etnode.zkitefly.eu.org/node1",
+    "https://etnode.zkitefly.eu.org/node2",
+];
 
 #[derive(Deserialize)]
 struct Peer {
+    id: String,
     hostname: String,
     ipv4: String,
     cost: String,
+}
+
+impl Peer {
+    fn local(&self) -> bool {
+        self.cost.eq_ignore_ascii_case("local")
+    }
+
+    fn has_address(&self) -> bool {
+        self.ipv4
+            .parse::<Ipv4Addr>()
+            .is_ok_and(|ip| !ip.is_unspecified())
+    }
+
+    fn unique<'a>(peers: &'a [Self], hostname: &str) -> Option<&'a Self> {
+        let mut candidates = peers.iter().filter(|peer| peer.hostname == hostname);
+        let peer = candidates.next()?;
+        if candidates.next().is_some()
+            || !peer.has_address()
+            || peer.id.is_empty()
+            || !peer.id.bytes().all(|b| b.is_ascii_digit())
+            || peers
+                .iter()
+                .filter(|p| p.id == peer.id || p.ipv4 == peer.ipv4)
+                .count()
+                != 1
+        {
+            return None;
+        }
+        Some(peer)
+    }
+
+    fn route(&self) -> Option<LinkRoute> {
+        let cost = self.cost.to_ascii_lowercase();
+        match cost.as_str() {
+            "p2p" => Some(LinkRoute::Direct),
+            "relay" => Some(LinkRoute::Relay),
+            _ => {
+                cost.strip_prefix("relay(")?
+                    .strip_suffix(')')?
+                    .parse::<NonZeroU16>()
+                    .ok()?;
+                Some(LinkRoute::Relay)
+            }
+        }
+    }
+}
+
+struct Tracker {
+    hostname: String,
+    id: Option<String>,
+    route: watch::Sender<Option<LinkRoute>>,
+}
+
+impl Tracker {
+    fn refresh(&mut self, peers: &[Peer]) -> bool {
+        if self.route.is_closed() {
+            return false;
+        }
+        let peer = Peer::unique(peers, &self.hostname)
+            .filter(|p| !p.local() && (self.hostname.starts_with(HOST_MARKER) == (p.ipv4 == HOST)));
+        let Some(id) = &self.id else {
+            let Some(peer) = peer else { return false };
+            self.id = Some(peer.id.clone());
+            // The first notification confirms identity even when cost is unknown.
+            self.route.send_replace(peer.route());
+            return true;
+        };
+        let route = peer.filter(|p| p.id == *id).and_then(Peer::route);
+        self.route.send_if_modified(|current| {
+            if *current == route {
+                return false;
+            }
+            *current = route;
+            true
+        });
+        true
+    }
 }
 
 #[derive(Deserialize)]
@@ -36,29 +124,37 @@ enum Discovery {
     Ready(u16),
 }
 
+pub struct Network {
+    pub name: String,
+    pub secret: String,
+    pub host_prefix: String,
+    pub hostname: String,
+    pub control: Option<u16>,
+    pub game: Option<u16>,
+}
+
+pub struct Server {
+    pub address: Ipv4Addr,
+    pub port: u16,
+    pub host_id: String,
+    pub local_id: String,
+}
+
 pub struct Tunnel {
     runtime: PathBuf,
     rpc: String,
+    host_prefix: String,
     direct_only: bool,
+    pending: Mutex<Vec<Tracker>>,
+    refresh: Notify,
 }
 
-pub async fn local_listener(game: Option<u16>, udp: bool) -> io::Result<(TcpListener, u16)> {
-    for _ in 0..8 {
-        let listener = TcpListener::bind((LOCAL, 0)).await?;
-        let port = listener.local_addr()?.port();
-        // The game may only listen on UDP or may start after the room opens.
-        if game == Some(port) {
-            continue;
-        }
-        if udp && let Err(error) = UdpSocket::bind((LOCAL, port)) {
-            if error.kind() == ErrorKind::AddrInUse {
-                continue;
-            }
-            return Err(error);
-        }
-        return Ok((listener, port));
+async fn local_bind(udp: bool) -> Result<SocketAddr> {
+    if udp {
+        return Ok(multiplayer_sdk::forwarding::loopback_sockets().await?.2);
     }
-    Err(ErrorKind::AddrInUse.into())
+    let tcp = TcpListener::bind((LOCAL, 0)).await.map_err(|_| "bind")?;
+    tcp.local_addr().map_err(|_| "bind")
 }
 
 fn node_is_local(node: &str) -> Result<bool> {
@@ -111,14 +207,19 @@ impl Tunnel {
         command
     }
 
-    pub async fn start(
-        request: &Request,
-        invite: &Invite,
-        id: &str,
-        host: Option<(u16, u16)>,
-    ) -> Result<(Self, Child)> {
-        let node = request.value("node")?;
-        let local = node_is_local(node)?;
+    pub async fn start(request: &Request, network: Network) -> Result<(Self, Child)> {
+        let node = request
+            .config
+            .get("node")
+            .map(String::as_str)
+            .unwrap_or("")
+            .trim();
+        let local = !node.is_empty() && node_is_local(node)?;
+        let direct_only = match request.config.get("route").map(String::as_str) {
+            None | Some("auto") => false,
+            Some("direct") => true,
+            _ => return Err("config"),
+        };
         let latency = request.value("latency")?;
         let ipv6 = request.value("ipv6")?;
         if !matches!(latency, "true" | "false") || !matches!(ipv6, "true" | "false") {
@@ -132,18 +233,19 @@ impl Tunnel {
                 return Err("dependency");
             }
         }
-        let (_, port) = local_listener(host.map(|(_, game)| game), false)
-            .await
-            .map_err(|_| "rpc_bind")?;
         let tunnel = Tunnel {
             runtime,
-            rpc: format!("{LOCAL}:{port}"),
-            direct_only: !local,
+            rpc: local_bind(false).await.map_err(|_| "rpc_bind")?.to_string(),
+            host_prefix: network.host_prefix,
+            direct_only,
+            pending: Mutex::default(),
+            refresh: Notify::new(),
         };
+        let machine_id = uuid::Uuid::new_v4();
         let mut command = tunnel.command("easytier-core.exe");
         command
-            .env("ET_NETWORK_NAME", invite.network_name())
-            .env("ET_NETWORK_SECRET", invite.secret())
+            .env("ET_NETWORK_NAME", network.name)
+            .env("ET_NETWORK_SECRET", network.secret)
             .args([
                 "--no-tun",
                 "--disable-upnp",
@@ -155,20 +257,24 @@ impl Tunnel {
                 "--compression",
                 "zstd",
                 "--machine-id",
-                id,
+                &machine_id.to_string(),
+                "--hostname",
+                &network.hostname,
                 "--private-mode",
                 "true",
                 "--latency-first",
                 latency,
                 "-p",
-                node,
             ]);
+        if node.is_empty() {
+            command.args(PUBLIC_NODES);
+        } else {
+            command.arg(node);
+        }
         if ipv6 == "false" {
             command.arg("--disable-ipv6");
         }
-        if tunnel.direct_only {
-            command.args(["--p2p-only", "-l", "tcp://0.0.0.0:0", "udp://0.0.0.0:0"]);
-        } else {
+        if local {
             // A loopback bootstrap is a local relay. Keep discovery on this machine.
             command.args([
                 "--bind-device",
@@ -180,24 +286,27 @@ impl Tunnel {
                 "tcp://127.0.0.1:0",
                 "udp://127.0.0.1:0",
             ]);
+        } else {
+            if direct_only {
+                command.arg("--p2p-only");
+            }
+            command.args(["-l", "tcp://0.0.0.0:0", "udp://0.0.0.0:0"]);
         }
-        if let Some((lobby, game)) = host {
+        if let Some(port) = network.control {
+            command.args(["-i", HOST, "--tcp-whitelist", &port.to_string()]);
+            if let Some(game) = network.game {
+                command.arg(game.to_string()).args(["--udp-whitelist", "0"]);
+            } else {
+                command.args(["--udp-whitelist", &port.to_string()]);
+            }
+        } else {
+            // Simultaneous DHCP requests can all advertise the same address before
+            // the first peer update. These addresses live only inside --no-tun.
+            let bytes = machine_id.as_bytes();
+            let address = Ipv4Addr::new(10, bytes[0], bytes[1], 2 + bytes[2] % 253);
             command.args([
                 "-i",
-                HOST,
-                "--hostname",
-                &format!("{PREFIX}{lobby}"),
-                "--tcp-whitelist",
-                &lobby.to_string(),
-                &game.to_string(),
-                "--udp-whitelist",
-                &game.to_string(),
-            ]);
-        } else {
-            command.args([
-                "-d",
-                "--hostname",
-                id,
+                &address.to_string(),
                 "--tcp-whitelist",
                 "0",
                 "--udp-whitelist",
@@ -226,7 +335,9 @@ impl Tunnel {
     }
 
     fn check_peers(&self, peers: &[Peer], local_port: Option<u16>) -> Result<Discovery> {
-        let mut hosts = peers.iter().filter(|p| p.hostname.starts_with(PREFIX));
+        let standard = self.host_prefix == STANDARD_HOST;
+        let marker = if standard { STANDARD_HOST } else { HOST_MARKER };
+        let mut hosts = peers.iter().filter(|p| p.hostname.starts_with(marker));
         let Some(server) = hosts.next() else {
             return Ok(Discovery::Waiting(if local_port.is_some() {
                 "host_register"
@@ -234,33 +345,41 @@ impl Tunnel {
                 "host_timeout"
             }));
         };
-        let port = server.hostname[PREFIX.len()..]
+        let port = server
+            .hostname
+            .strip_prefix(&self.host_prefix)
+            .ok_or("host_conflict")?
             .parse::<NonZeroU16>()
             .map_err(|_| "host_conflict")?
             .get();
         if hosts.next().is_some()
-            || server.ipv4 != HOST
-            || (server.cost == "Local") != local_port.is_some()
+            || server.hostname != format!("{}{port}", self.host_prefix)
+            || (!standard && server.ipv4 != HOST)
+            || (standard && port <= 1024)
+            || server.local() != local_port.is_some()
+            || Peer::unique(peers, &server.hostname).is_none()
             || local_port.is_some_and(|own| own != port)
         {
             return Err("host_conflict");
         }
         // Routes can appear before DHCP completes and before a direct path exists.
         if local_port.is_none() {
-            if !peers
-                .iter()
-                .any(|p| p.cost == "Local" && !p.ipv4.is_empty())
-            {
+            if !peers.iter().any(|p| p.local() && p.has_address()) {
                 return Ok(Discovery::Waiting("address_timeout"));
             }
-            if self.direct_only && !server.cost.eq_ignore_ascii_case("p2p") {
+            if self.direct_only && server.route() != Some(LinkRoute::Direct) {
                 return Ok(Discovery::Waiting("p2p_timeout"));
             }
         }
         Ok(Discovery::Ready(port))
     }
 
-    pub async fn discover(&self, local_port: Option<u16>) -> Result<u16> {
+    async fn peers(&self) -> Result<Vec<Peer>> {
+        let bytes = self.cli(&["peer"], "peer_query").await?;
+        serde_json::from_slice(&bytes).map_err(|_| "rpc_response")
+    }
+
+    pub async fn discover(&self, local_port: Option<u16>) -> Result<Server> {
         let mut waiting = "rpc_timeout";
         let discovery = async {
             loop {
@@ -281,11 +400,21 @@ impl Tunnel {
             }
             waiting = "peer_query";
             loop {
-                let bytes = self.cli(&["peer"], "peer_query").await?;
-                let peers: Vec<Peer> =
-                    serde_json::from_slice(&bytes).map_err(|_| "rpc_response")?;
+                let peers = self.peers().await?;
                 match self.check_peers(&peers, local_port)? {
-                    Discovery::Ready(port) => return Ok(port),
+                    Discovery::Ready(port) => {
+                        let host = peers
+                            .iter()
+                            .find(|p| p.hostname.starts_with(&self.host_prefix))
+                            .unwrap();
+                        let local = peers.iter().find(|p| p.local()).ok_or("peer_query")?;
+                        return Ok(Server {
+                            address: host.ipv4.parse().map_err(|_| "rpc_response")?,
+                            port,
+                            host_id: host.id.clone(),
+                            local_id: local.id.clone(),
+                        });
+                    }
                     Discovery::Waiting(reason) => waiting = reason,
                 }
                 sleep(Duration::from_millis(500)).await;
@@ -295,20 +424,67 @@ impl Tunnel {
         result.map_err(|_| waiting)?
     }
 
-    pub async fn forward(&self, target: u16, udp: bool) -> Result<u16> {
-        let (_, port) = local_listener(None, udp)
-            .await
-            .map_err(|_| if udp { "forward" } else { "lobby_forward" })?;
-        let bind = format!("{LOCAL}:{port}");
-        let dest = format!("{HOST}:{target}");
-        let tcp_error = if udp { "game_tcp" } else { "lobby_forward" };
-        self.cli(&["port-forward", "add", "tcp", &bind, &dest], tcp_error)
-            .await?;
-        if udp {
-            self.cli(&["port-forward", "add", "udp", &bind, &dest], "game_udp")
+    pub async fn identify(&self, hostname: &str) -> Result<watch::Receiver<Option<LinkRoute>>> {
+        let (route, mut receiver) = watch::channel(None);
+        self.pending.lock().unwrap().push(Tracker {
+            hostname: hostname.into(),
+            id: None,
+            route,
+        });
+        self.refresh.notify_one();
+        receiver.changed().await.map_err(|_| "peer_identity")?;
+        if self.direct_only && *receiver.borrow() != Some(LinkRoute::Direct) {
+            return Err("p2p_timeout");
+        }
+        Ok(receiver)
+    }
+
+    pub async fn monitor(&self) -> Result<()> {
+        let mut trackers = Vec::new();
+        loop {
+            tokio::select! {
+                _ = self.refresh.notified() => {}
+                _ = sleep(Duration::from_secs(5)), if !trackers.is_empty() => {}
+            }
+            trackers.append(&mut self.pending.lock().unwrap());
+            trackers.retain(|tracker| !tracker.route.is_closed());
+            if trackers.is_empty() {
+                continue;
+            }
+            // Every signed connection shares one poll. A failed poll clears stale routes.
+            let peers = self.peers().await.unwrap_or_default();
+            trackers.retain_mut(|tracker| tracker.refresh(&peers));
+        }
+    }
+
+    pub async fn routes(&self, tx: watch::Sender<HashMap<String, LinkRoute>>) -> Result<()> {
+        loop {
+            let mut routes = HashMap::new();
+            for peer in self.peers().await.unwrap_or_default() {
+                if let Some(route) = peer.route() {
+                    routes.insert(peer.id, route);
+                }
+            }
+            tx.send_if_modified(|current| {
+                if *current == routes {
+                    return false;
+                }
+                *current = routes;
+                true
+            });
+            sleep(Duration::from_secs(5)).await;
+        }
+    }
+
+    pub async fn forward(&self, host: Ipv4Addr, target: u16, udp: bool) -> Result<SocketAddr> {
+        let addr = local_bind(udp).await.map_err(|_| "forward")?;
+        let bind = addr.to_string();
+        let dest = format!("{host}:{target}");
+        for protocol in std::iter::once("tcp").chain(udp.then_some("udp")) {
+            self.cli(&["port-forward", "add", protocol, &bind, &dest], "forward")
                 .await?;
         }
-        Ok(port)
+        Ok(addr)
     }
 }
 
@@ -316,32 +492,59 @@ impl Tunnel {
 mod tests {
     use super::*;
 
-    #[test]
-    fn discovery_reports_the_next_missing_step_before_forwarding() {
-        let tunnel = Tunnel {
+    const HOST_PREFIX: &str = "mdn-host-0011223344556677-";
+    const GUEST: &str = "meridian-peer-0011223344556678";
+
+    fn tunnel() -> Tunnel {
+        Tunnel {
             runtime: PathBuf::new(),
             rpc: String::new(),
-            direct_only: true,
-        };
-        let mut peers = vec![Peer {
-            hostname: "guest".into(),
-            ipv4: String::new(),
-            cost: "Local".into(),
-        }];
+            direct_only: false,
+            host_prefix: HOST_PREFIX.into(),
+            pending: Mutex::default(),
+            refresh: Notify::new(),
+        }
+    }
+
+    fn guest() -> Peer {
+        Peer {
+            id: "1234".into(),
+            hostname: GUEST.into(),
+            ipv4: "10.118.1.2".into(),
+            cost: "p2p".into(),
+        }
+    }
+
+    fn host() -> Peer {
+        Peer {
+            id: "1235".into(),
+            hostname: format!("{HOST_PREFIX}2345"),
+            ipv4: HOST.into(),
+            cost: "relay(2)".into(),
+        }
+    }
+
+    #[test]
+    fn discovery_checks_the_invited_host_and_dhcp_before_applying_route_policy() {
+        let mut tunnel = tunnel();
+        let mut peers = vec![guest()];
+        peers[0].cost = "Local".into();
+        peers[0].ipv4.clear();
         assert!(matches!(
             tunnel.check_peers(&peers, None),
             Ok(Discovery::Waiting("host_timeout"))
         ));
-        peers.push(Peer {
-            hostname: format!("{PREFIX}1234"),
-            ipv4: HOST.into(),
-            cost: "Relay".into(),
-        });
+        peers.push(host());
         assert!(matches!(
             tunnel.check_peers(&peers, None),
             Ok(Discovery::Waiting("address_timeout"))
         ));
-        peers[0].ipv4 = LOCAL.to_string();
+        peers[0].ipv4 = "10.118.1.2".into();
+        assert!(matches!(
+            tunnel.check_peers(&peers, None),
+            Ok(Discovery::Ready(2345))
+        ));
+        tunnel.direct_only = true;
         assert!(matches!(
             tunnel.check_peers(&peers, None),
             Ok(Discovery::Waiting("p2p_timeout"))
@@ -349,7 +552,78 @@ mod tests {
         peers[1].cost = "P2P".into();
         assert!(matches!(
             tunnel.check_peers(&peers, None),
-            Ok(Discovery::Ready(1234))
+            Ok(Discovery::Ready(2345))
         ));
+        peers[1].hostname = "mdn-host-abcdef0123456789-2345".into();
+        assert!(matches!(
+            tunnel.check_peers(&peers, None),
+            Err("host_conflict")
+        ));
+        peers.push(host());
+        assert!(matches!(
+            tunnel.check_peers(&peers, None),
+            Err("host_conflict")
+        ));
+    }
+
+    #[test]
+    fn host_registration_requires_its_own_announcement_on_the_bound_port() {
+        let tunnel = tunnel();
+        let mut peers = [host()];
+        assert!(matches!(
+            tunnel.check_peers(&peers, Some(2345)),
+            Err("host_conflict")
+        ));
+        peers[0].cost = "Local".into();
+        assert!(matches!(
+            tunnel.check_peers(&peers, Some(2345)),
+            Ok(Discovery::Ready(2345))
+        ));
+        assert!(matches!(
+            tunnel.check_peers(&peers, Some(2346)),
+            Err("host_conflict")
+        ));
+        peers[0].ipv4 = "10.118.1.3".into();
+        assert!(matches!(
+            tunnel.check_peers(&peers, Some(2345)),
+            Err("host_conflict")
+        ));
+    }
+
+    #[test]
+    fn one_signed_connection_tracks_only_the_initial_peer_id_until_drop() {
+        let (route, receiver) = watch::channel(None);
+        let mut tracker = Tracker {
+            hostname: GUEST.into(),
+            id: None,
+            route,
+        };
+        let mut peers = [guest(), host()];
+        peers[0].cost = "Local".into();
+        assert!(!tracker.refresh(&peers));
+        peers[0] = guest();
+        peers[0].ipv4.clear();
+        assert!(!tracker.refresh(&peers));
+        peers[0] = guest();
+        peers[1].id = peers[0].id.clone();
+        assert!(!tracker.refresh(&peers));
+        peers[1] = host();
+        peers[1].hostname = GUEST.into();
+        assert!(!tracker.refresh(&peers));
+        peers[1] = host();
+        assert!(tracker.refresh(&peers));
+        assert_eq!(*receiver.borrow(), Some(LinkRoute::Direct));
+        peers[0].cost = "relay(2)".into();
+        assert!(tracker.refresh(&peers));
+        assert_eq!(*receiver.borrow(), Some(LinkRoute::Relay));
+        assert!(tracker.refresh(&[]));
+        assert_eq!(*receiver.borrow(), None);
+        assert!(tracker.refresh(&peers));
+        assert_eq!(*receiver.borrow(), Some(LinkRoute::Relay));
+        peers[0].id = "6789".into();
+        assert!(tracker.refresh(&peers));
+        assert_eq!(*receiver.borrow(), None);
+        drop(receiver);
+        assert!(!tracker.refresh(&peers));
     }
 }

@@ -22,6 +22,9 @@ try {
     }
     cargo build --locked --release --target-dir target
     if ($LASTEXITCODE) { throw 'Plugin build failed' }
+    $sdk = (Resolve-Path -LiteralPath '../Meridian/crates/sdk').Path
+    cargo build --locked --release --target-dir (Join-Path $PSScriptRoot 'target') --manifest-path (Join-Path $sdk 'Cargo.toml') --features lan --bin lan_adapter
+    if ($LASTEXITCODE) { throw 'Virtual LAN adapter build failed' }
     $destination = 'dist/easytier'
     $runtime = (New-Item -ItemType Directory -Force (Join-Path $destination 'easytier')).FullName
     Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -39,7 +42,9 @@ try {
     Copy-Item -LiteralPath 'LICENSE' -Destination "$destination/LICENSE-Meridian.txt" -Force
     Copy-Item -LiteralPath 'LICENSE-EasyTier.txt', 'THIRD-PARTY.txt', 'THIRD-PARTY-Rust.txt' -Destination $destination -Force
     Copy-Item -LiteralPath 'plugin.toml', 'icon.png', 'target/release/meridian_easytier.exe' -Destination $destination -Force
-    Copy-Item -LiteralPath 'lang' -Destination $destination -Recurse -Force
+    Copy-Item -LiteralPath 'target/release/lan_adapter.exe', (Join-Path $sdk 'wintun/wintun.dll'), (Join-Path $sdk 'wintun/LICENSE.txt') -Destination $destination -Force
+    New-Item -ItemType Directory -Force "$destination/lang" | Out-Null
+    Copy-Item -LiteralPath 'lang/en.toml', 'lang/zh.toml' -Destination "$destination/lang" -Force
     $archivePath = 'dist/Meridian-EasyTier-windows-x64.zip'
     Compress-Archive -LiteralPath $destination -DestinationPath $archivePath -Force
     Write-Host (Resolve-Path $archivePath)

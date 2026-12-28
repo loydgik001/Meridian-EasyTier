@@ -1,15 +1,17 @@
 [package]
 name = "meridian_easytier"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 license = "GPL-3.0-only"
 repository = "https://github.com/loydgik001/Meridian-EasyTier"
 publish = false
 
 [dependencies]
-multiplayer_sdk = { path = "../Meridian/crates/sdk", version = "0.1.1" }
+image = { version = "0.25", default-features = false, features = ["png"] }
+multiplayer_sdk = { path = "../Meridian/crates/sdk", version = "0.2.0", features = ["overlay", "lan", "forwarding"] }
+ring = "0.17.14"
+base64 = "0.21.7"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 uuid = { version = "1", features = ["v4"] }
-getrandom = "0.4"

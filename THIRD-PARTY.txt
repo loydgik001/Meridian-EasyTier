@@ -2,7 +2,7 @@ Meridian-EasyTier — Third-party notices / 第三方声明
 
 Rust dependencies / Rust 依赖许可 · THIRD-PARTY-Rust.txt
 
-Meridian SDK 0.1.0 (multiplayer_sdk)
+Meridian SDK 0.2.0 (multiplayer_sdk, lan_adapter.exe)
   GPL-3.0-only · LICENSE-Meridian.txt
   https://github.com/loydgik001/Meridian
 
@@ -23,3 +23,9 @@ WinPcap 4.1.3 (Packet.dll, x64 Vista ABI)
   DLL SHA-256  ab3cce674f5216895fd26a073771f82b05d4c8b214a89f0f288a59774a06b14b
   The EasyTier core imports Packet.dll at startup. Only this userspace library is bundled.
   EasyTier 启动时加载 Packet.dll。插件仅附带该用户态库。
+
+Wintun 0.14.1 (wintun.dll, amd64)
+  Copyright © 2018-2021 WireGuard LLC. All Rights Reserved.
+  Prebuilt Binaries License · LICENSE.txt
+  https://www.wintun.net/builds/wintun-0.14.1.zip
+  DLL SHA-256  e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce

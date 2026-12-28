@@ -1,63 +1,109 @@
 mod easytier;
+mod extras;
+mod identity;
 mod invite;
-mod lobby;
+mod scaffolding;
+mod standard;
+mod standard_invite;
 
-use easytier::{Tunnel, local_listener};
+use easytier::Tunnel;
+use identity::Player;
 use invite::Invite;
-use lobby::{Client, Player, Server};
-use multiplayer_sdk::{Request, Result, Role, peers, ready, run};
-use std::{net::Ipv4Addr, num::NonZeroU16};
+use multiplayer_sdk::{
+    Commands, Request, Result, Role,
+    capabilities::Purpose,
+    room::{self, Platform, overlay},
+    run,
+};
+use std::{net::Ipv4Addr, rc::Rc};
+use tokio::{net::TcpStream, sync::mpsc};
 
 const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
 
-async fn session(request: Request) -> Result<()> {
-    let name = request.value("player")?;
-    if request.plugin != "easytier" || !request.ports.is_empty() || !Player::valid_name(name) {
-        return Err("config");
+async fn session(request: Request, commands: Commands) -> Result<()> {
+    if request.plugin != "easytier" {
+        return Err("protocol");
     }
-    let player = Player::new(name.trim());
-    let (invite, server) = match request.role {
-        Role::Host => {
-            let game = request
-                .value("port")?
-                .parse::<NonZeroU16>()
-                .map_err(|_| "config")?
-                .get();
-            let (listener, port) = local_listener(Some(game), false)
-                .await
-                .map_err(|_| "lobby_listen")?;
-            (Invite::generate()?, Some((listener, port, game)))
-        }
+    let standard = request.value("room_protocol")? == "scaffolding";
+    // Standard rooms load images only after the peer negotiates profiles.
+    let avatar = request
+        .config
+        .get("avatar")
+        .filter(|p| !standard && !p.is_empty());
+    let player = Player::load(request.value("player")?, avatar.map(String::as_str))?;
+    if standard {
+        return standard::session(request, player, commands).await;
+    }
+    let request = &request;
+    let (invite, listener) = match request.role {
+        Role::Host => (
+            Invite::generate(player.id(), request.lan)?,
+            Some(overlay::sockets().await?),
+        ),
         Role::Join => {
-            let code = request.value("invite").map_err(|_| "invite")?;
-            (Invite::parse(code)?, None)
+            let field = request.purpose(Purpose::InviteCode).ok_or("invite")?;
+            let invite = Invite::parse(request.value(field).map_err(|_| "invite")?, request.lan)?;
+            if player.id() == invite.host {
+                return Err("self");
+            }
+            (invite, None)
         }
     };
-    let host = server.as_ref().map(|(_, port, game)| (*port, *game));
-    let (tunnel, mut core) = Tunnel::start(&request, &invite, &player.machine_id, host).await?;
+    let host_port = listener.as_ref().map(|(_, _, address)| address.port());
+    let hostname = player.hostname(invite, host_port);
+    let (tunnel, mut core) = Tunnel::start(
+        request,
+        easytier::Network {
+            name: invite.network_name(),
+            secret: invite.secret(),
+            host_prefix: invite.host_prefix(),
+            hostname,
+            control: host_port,
+            game: None,
+        },
+    )
+    .await?;
+    let tunnel = Rc::new(tunnel);
     let connected = async {
-        let lobby_port = tunnel.discover(host.map(|(port, _)| port)).await?;
-        if let Some((listener, _, game)) = server {
-            ready(Some(&invite.0), &format!("{LOCAL}:{game}"));
-            peers(0);
-            Server::serve(listener, player, game)
-                .await
-                .map_err(|_| "lobby")
+        let server = tunnel.discover(host_port).await?;
+        let port = server.port;
+        let network = tunnel.clone();
+        let node = player.clone();
+        let identify =
+            async move |socket: &mut TcpStream| node.identify(socket, &network, invite, port).await;
+        if let Some((tcp, udp, _)) = listener {
+            let (connections, incoming) = mpsc::channel(room::MAX_PEERS);
+            let host = room::run(request, commands, "127.0.0.1", async move |controls| {
+                room::host(player, invite.code(), incoming, request, controls).await
+            });
+            tokio::select! {
+                result=overlay::host(tcp,udp,invite.key(),request.lan,connections,identify)=>result,
+                result=host=>result,
+            }
         } else {
-            let control = tunnel.forward(lobby_port, false).await?;
-            let (mut client, game, count) = Client::connect(control, player).await?;
-            let local = tunnel.forward(game, true).await?;
-            ready(None, &format!("{LOCAL}:{local}"));
-            peers(count);
-            client.monitor(count).await
+            let local = tunnel.forward(server.address, port, true).await?;
+            overlay::join(
+                local,
+                invite.key(),
+                request.lan,
+                identify,
+                async move |host, connection| {
+                    room::run(request, commands, "", async move |controls| {
+                        room::join(player, host, invite.code(), connection, request, controls).await
+                    })
+                    .await
+                },
+            )
+            .await
         }
     };
     tokio::select! {
-        _ = core.wait() => Err("core_exit"),
-        result = connected => result,
+        _=core.wait()=>Err("core_exit"),
+        result=tunnel.monitor()=>result,
+        result=connected=>result,
     }
 }
 
 fn main() {
-    run(|request, _| session(request));
+    run(session);
 }

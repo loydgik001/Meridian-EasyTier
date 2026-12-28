@@ -1,62 +1,75 @@
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use multiplayer_sdk::Result;
+use ring::{
+    digest::{self, SHA256},
+    rand::{SecureRandom, SystemRandom},
+};
 
-const ALPHABET: &[u8; 34] = b"0123456789ABCDEFGHJKLMNPQRSTUVWXYZ";
-
-pub struct Invite(pub String);
+#[derive(Clone, Copy)]
+pub struct Invite {
+    pub host: u64,
+    lan: bool,
+    ticket: [u8; 16],
+}
 
 impl Invite {
-    pub fn generate() -> Result<Self> {
-        let mut bytes = [0; 16];
-        getrandom::fill(&mut bytes).map_err(|_| "invite_create")?;
-        let value = u128::from_le_bytes(bytes) % 34u128.pow(16);
-        Ok(Self::encode(value - value % 7))
+    pub fn generate(host: u64, lan: bool) -> Result<Self> {
+        let mut ticket = [0; 16];
+        SystemRandom::new()
+            .fill(&mut ticket)
+            .map_err(|_| "invite_create")?;
+        Ok(Self { host, lan, ticket })
     }
 
-    fn encode(mut value: u128) -> Self {
-        let mut code = String::from("U/");
-        for i in 0..16 {
-            if i > 0 && i % 4 == 0 {
-                code.push('-');
-            }
-            code.push(ALPHABET[(value % 34) as usize] as char);
-            value /= 34;
-        }
-        Self(code)
+    pub fn code(self) -> String {
+        let mode = if self.lan { "ETL2" } else { "ET2" };
+        let bytes = [self.host.to_be_bytes().as_slice(), &self.ticket].concat();
+        format!("{mode}-{}", URL_SAFE_NO_PAD.encode(bytes))
     }
 
-    pub fn parse(code: &str) -> Result<Self> {
-        let payload = code.trim().strip_prefix("U/").ok_or("invite")?;
-        if payload.len() != 19 {
+    pub fn parse(code: &str, lan: bool) -> Result<Self> {
+        let (prefix, payload) = code.trim().split_once('-').ok_or("invite")?;
+        if !matches!(prefix, "ET2" | "ETL2") || payload.len() != 32 {
             return Err("invite");
         }
-        // Scaffolding transmits the least significant base-34 digit first.
-        let mut value = 0u128;
-        for (position, ch) in payload.bytes().enumerate().rev() {
-            if matches!(position, 4 | 9 | 14) {
-                if ch != b'-' {
-                    return Err("invite");
-                }
-                continue;
-            }
-            let digit = match ch.to_ascii_uppercase() {
-                b'I' => 1,
-                b'O' => 0,
-                c => ALPHABET.iter().position(|&d| d == c).ok_or("invite")?,
-            };
-            value = value * 34 + digit as u128;
+        let mut data = [0; 24];
+        URL_SAFE_NO_PAD
+            .decode_slice(payload, &mut data)
+            .map_err(|_| "invite")?;
+        if lan != (prefix == "ETL2") {
+            return Err("modeMismatch");
         }
-        if !value.is_multiple_of(7) {
-            return Err("invite");
-        }
-        Ok(Self::encode(value))
+        let (host, ticket) = data.split_at(8);
+        Ok(Self {
+            host: u64::from_be_bytes(host.try_into().unwrap()),
+            ticket: ticket.try_into().unwrap(),
+            lan,
+        })
     }
 
+    pub fn host_prefix(&self) -> String {
+        format!("mdn-host-{:016x}-", self.host)
+    }
+
+    // Bootstrap nodes see the network name. Keep discovery, network credentials
+    // and the local transport handshake in separate domains.
+    fn derive(&self, label: &[u8]) -> [u8; 16] {
+        let mut context = digest::Context::new(&SHA256);
+        context.update(label);
+        context.update(self.code().as_bytes());
+        context.finish().as_ref()[..16].try_into().unwrap()
+    }
     pub fn network_name(&self) -> String {
-        format!("scaffolding-mc-{}", &self.0[2..11])
+        format!(
+            "meridian-{}",
+            URL_SAFE_NO_PAD.encode(self.derive(b"network"))
+        )
     }
-
-    pub fn secret(&self) -> &str {
-        &self.0[12..]
+    pub fn secret(&self) -> String {
+        URL_SAFE_NO_PAD.encode(self.derive(b"secret"))
+    }
+    pub fn key(&self) -> [u8; 16] {
+        self.derive(b"overlay")
     }
 }
 
@@ -65,13 +78,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn least_significant_digit_first_and_ambiguous_letters() {
-        let invite = Invite::parse("U/iIOO-OOOO-0000-0000").unwrap();
-        assert_eq!(invite.network_name(), "scaffolding-mc-1100-0000");
-        assert_eq!(invite.secret(), "0000-0000");
-        assert!(Invite::parse("U/1000-0000-0000-0000").is_err());
-        assert!(Invite::parse("U/000-00000-0000-0000").is_err());
-        let generated = Invite::generate().unwrap();
-        assert!(Invite::parse(&generated.0).unwrap().0 == generated.0);
+    fn invitations_pin_the_host_and_mode_and_separate_sessions() {
+        for lan in [false, true] {
+            let invitation = Invite::generate(u64::MAX, lan).unwrap();
+            let code = invitation.code();
+            let parsed = Invite::parse(&code, lan).unwrap();
+            assert_eq!(parsed.host, u64::MAX);
+            assert!(invitation.network_name() == parsed.network_name());
+            assert!(invitation.secret() == parsed.secret());
+            assert!(invitation.key() == parsed.key());
+            assert!(Invite::parse(&code, !lan).err() == Some("modeMismatch"));
+            assert!(
+                invitation.network_name()
+                    != Invite::generate(u64::MAX, lan).unwrap().network_name()
+            );
+            assert!(Invite::parse(&code[1..], lan).is_err());
+        }
     }
 }
